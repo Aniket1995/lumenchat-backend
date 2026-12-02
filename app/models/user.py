@@ -12,6 +12,7 @@ from sqlalchemy import (
     DateTime,
     Float,
     ForeignKey,
+    Index,
     String,
     Text,
     func,
@@ -44,6 +45,12 @@ class User(UUIDPrimaryKeyMixin, TimestampMixin, Base):
         default=True,
         server_default=text("true"),
         nullable=False,
+    )
+
+    __table_args__ = (
+        # WHY: UserRepository.get_by_email filters on lower(email); a plain B-tree
+        # index on email cannot satisfy lower(email) = ... lookups in PostgreSQL.
+        Index("ix_users_email_lower", func.lower(email), unique=True),
     )
 
     # WHY: passive_deletes=True delegates child cleanup to PostgreSQL ON DELETE

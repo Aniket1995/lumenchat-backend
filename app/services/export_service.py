@@ -11,9 +11,12 @@ from datetime import UTC, datetime
 from typing import Any, Literal
 
 from app.core.exceptions import NotFoundError
+from app.models.attachment import Attachment
 from app.models.conversation import Conversation
 from app.models.message import Message
 from app.repositories.conversation_repository import ConversationRepository
+from app.schemas.attachment import AttachmentOut
+from app.services.chat_helpers import safe_message_attachments
 
 logger = logging.getLogger(__name__)
 ExportFormat = Literal["md", "json"]
@@ -134,6 +137,19 @@ def _format_rich_blocks_markdown(rich_blocks: list[dict[str, Any]]) -> list[str]
     return lines
 
 
+def _format_attachments_markdown(attachments: list[Attachment]) -> list[str]:
+    """Render message file attachments into a concise Markdown bullet list."""
+    lines = ["", "**Attachments:**"]
+    for att in attachments:
+        meta = [att.kind, f"{att.size_bytes} bytes"]
+        if att.kind == "image" and att.width is not None and att.height is not None:
+            meta.append(f"{att.width}x{att.height}")
+        if att.kind == "pdf" and att.page_count is not None:
+            meta.append(f"{att.page_count} pages")
+        lines.append(f"- `{att.filename}` ({', '.join(meta)})")
+    return lines
+
+
 def _render_markdown(
     conversation: Conversation,
     messages: list[Message],
@@ -186,6 +202,10 @@ def _render_markdown(
         elif msg.is_stopped:
             lines.extend(["", "*[Generation stopped before output]*"])
 
+        attachments = safe_message_attachments(msg)
+        if attachments:
+            lines.extend(_format_attachments_markdown(attachments))
+
         if msg.rich_blocks:
             lines.extend(_format_rich_blocks_markdown(msg.rich_blocks))
 
@@ -222,6 +242,10 @@ def _render_json(
                 "feedback": msg.feedback,
                 "is_stopped": msg.is_stopped,
                 "token_usage": msg.token_usage,
+                "attachments": [
+                    AttachmentOut.from_orm_model(att).model_dump(mode="json")
+                    for att in safe_message_attachments(msg)
+                ],
                 "created_at": msg.created_at.isoformat(),
             }
             for msg in messages

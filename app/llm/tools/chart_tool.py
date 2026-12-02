@@ -35,7 +35,13 @@ RENDER_CHART_TOOL_DEFINITION: dict[str, Any] = {
     "function": {
         "name": "render_chart",
         "description": (
-            "Render an interactive bar, line, area, or pie chart from structured data."
+            "Render an interactive bar, line, area, or pie chart from structured data. "
+            "Always invoke this tool when the user asks for charts, plots, graphs, or visual "
+            "metric comparisons. Example arguments: "
+            '{"chart_type": "bar", "title": "Comparison", "x_key": "metric", '
+            '"series": [{"key": "option_a", "label": "Option A"}, '
+            '{"key": "option_b", "label": "Option B"}], '
+            '"data": [{"metric": "Speed", "option_a": 9, "option_b": 5}]}.'
         ),
         "parameters": {
             "type": "object",

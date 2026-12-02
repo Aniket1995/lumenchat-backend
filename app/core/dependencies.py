@@ -27,10 +27,12 @@ from app.llm.base import BaseLLMProvider
 from app.llm.mock_provider import MockLLMProvider
 from app.llm.ollama_provider import OllamaProvider
 from app.models.user import User
+from app.repositories.attachment_repository import AttachmentRepository
 from app.repositories.conversation_repository import ConversationRepository
 from app.repositories.message_repository import MessageRepository
 from app.repositories.settings_repository import SettingsRepository
 from app.repositories.user_repository import UserRepository
+from app.services.attachment_service import AttachmentService
 from app.services.auth_service import AuthService
 from app.services.chat_stream_service import ChatStreamService
 from app.services.conversation_service import ConversationService
@@ -207,12 +209,19 @@ def get_conversation_service(
     cache_service: CacheService = Depends(get_cache_service),
 ) -> ConversationService:
     """Construct a request-scoped ``ConversationService`` instance."""
+    attachment_repo = AttachmentRepository(session)
     return ConversationService(
         conversation_repo=ConversationRepository(session),
         settings_repo=SettingsRepository(session),
         app_settings=settings,
         cache_service=cache_service,
         commit=session.commit,
+        attachment_repo=attachment_repo,
+        attachment_service=AttachmentService(
+            attachment_repo=attachment_repo,
+            app_settings=settings,
+            commit=session.commit,
+        ),
     )
 
 
@@ -234,6 +243,18 @@ def get_message_service(
         message_repo=MessageRepository(session),
         conversation_repo=ConversationRepository(session),
         cache_service=cache_service,
+        commit=session.commit,
+    )
+
+
+def get_attachment_service(
+    session: AsyncSession = Depends(get_db_session),
+    settings: Settings = Depends(get_settings),
+) -> AttachmentService:
+    """Construct a request-scoped ``AttachmentService`` instance."""
+    return AttachmentService(
+        attachment_repo=AttachmentRepository(session),
+        app_settings=settings,
         commit=session.commit,
     )
 
@@ -268,6 +289,11 @@ def get_chat_stream_service(
     cache_service: CacheService = Depends(get_cache_service),
 ) -> ChatStreamService:
     """Construct a request-scoped ``ChatStreamService`` instance."""
+    attachment_service = AttachmentService(
+        attachment_repo=AttachmentRepository(session),
+        app_settings=settings,
+        commit=session.commit,
+    )
     return ChatStreamService(
         conversation_repo=ConversationRepository(session),
         message_repo=MessageRepository(session),
@@ -276,6 +302,7 @@ def get_chat_stream_service(
         app_settings=settings,
         commit=session.commit,
         cache_service=cache_service,
+        attachment_service=attachment_service,
     )
 
 

@@ -17,6 +17,7 @@ from typing import Any
 
 from pydantic import ValidationError
 
+from app.llm.chart_normalizer import normalize_chart_arguments
 from app.schemas.rich_block import (
     ChartBlock,
     ChartPayload,
@@ -211,7 +212,7 @@ def extract_fenced_charts(markdown_text: str) -> tuple[str, list[ChartBlock]]:
         parts.append(markdown_text[last_idx : match.start()])
         raw_body = match.group(1)
         try:
-            parsed_args = repair_tool_arguments(raw_body)
+            parsed_args = normalize_chart_arguments(repair_tool_arguments(raw_body))
             payload = ChartPayload.model_validate(parsed_args)
             charts.append(ChartBlock(payload=payload))
         except (ToolArgumentParseError, ValidationError) as exc:

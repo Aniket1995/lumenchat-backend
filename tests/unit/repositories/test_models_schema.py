@@ -29,12 +29,13 @@ class TestORMModelSchema:
     """Verify table metadata, column defaults, constraints, indexes, and cascades."""
 
     def test_expected_tables_registered_on_base(self) -> None:
-        """Base metadata must contain all four core tables."""
+        """Base metadata must contain all five core tables."""
         assert set(Base.metadata.tables.keys()) == {
             "users",
             "user_settings",
             "conversations",
             "messages",
+            "attachments",
         }
 
     def test_column_defaults(self) -> None:
@@ -98,17 +99,30 @@ class TestORMModelSchema:
         user_indexes = {idx.name: idx for idx in User.__table__.indexes}
         assert "ix_users_email" in user_indexes
         assert user_indexes["ix_users_email"].unique is True
+        assert "ix_users_email_lower" in user_indexes
+        assert user_indexes["ix_users_email_lower"].unique is True
 
         conv_indexes = {idx.name for idx in Conversation.__table__.indexes}
         assert {
             "ix_conversations_user_pinned_updated",
+            "ix_conversations_user_updated",
             "ix_conversations_title_lower",
+            "ix_conversations_title_trgm",
         }.issubset(conv_indexes)
 
         msg_indexes = {idx.name: idx for idx in Message.__table__.indexes}
-        assert "ix_messages_conversation_sequence" in msg_indexes
+        assert {
+            "ix_messages_conversation_sequence",
+            "ix_messages_conv_visible_seq",
+            "ix_messages_conv_role_seq",
+        }.issubset(msg_indexes)
         assert [c.name for c in msg_indexes["ix_messages_conversation_sequence"].columns] == [
             "conversation_id",
+            "sequence",
+        ]
+        assert [c.name for c in msg_indexes["ix_messages_conv_role_seq"].columns] == [
+            "conversation_id",
+            "role",
             "sequence",
         ]
 

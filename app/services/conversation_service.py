@@ -16,6 +16,7 @@ from app.events.cache import (
     conv_messages_cache_key,
     convs_default_cache_key,
 )
+from app.repositories.attachment_repository import AttachmentRepository
 from app.repositories.conversation_repository import ConversationRepository
 from app.repositories.settings_repository import SettingsRepository
 from app.schemas.conversation import (
@@ -24,6 +25,7 @@ from app.schemas.conversation import (
     ConversationUpdate,
     PaginatedConversations,
 )
+from app.services.attachment_service import AttachmentService
 from app.services.transaction import CommitCallback, maybe_commit
 
 logger = logging.getLogger(__name__)
@@ -61,6 +63,8 @@ class ConversationService:
         cache_service: CacheService | None = None,
         *,
         commit: CommitCallback | None = None,
+        attachment_repo: AttachmentRepository | None = None,
+        attachment_service: AttachmentService | None = None,
     ) -> None:
         """Initialize ``ConversationService`` with repositories, config, and optional cache."""
         self._conversation_repo = conversation_repo
@@ -68,6 +72,8 @@ class ConversationService:
         self._app_settings = app_settings
         self._cache = cache_service
         self._commit = commit
+        self._attachment_repo = attachment_repo
+        self._attachment_service = attachment_service
 
     async def _invalidate_default_list(self, user_id: uuid.UUID) -> None:
         """Invalidate the cached default conversation list for ``user_id``."""
@@ -226,13 +232,20 @@ class ConversationService:
         user_id: uuid.UUID,
         conversation_id: uuid.UUID,
     ) -> None:
-        """Delete a user-owned conversation and cascade-remove its messages.
+        """Delete a user-owned conversation and cascade-remove its messages and attachments.
 
         Raises
         ------
         NotFoundError
             If the conversation does not exist or belongs to another user.
         """
+        storage_keys: list[str] = []
+        if self._attachment_repo is not None:
+            storage_keys = await self._attachment_repo.list_storage_keys_for_conversation(
+                conversation_id,
+                user_id,
+            )
+
         deleted = await self._conversation_repo.delete_for_user(conversation_id, user_id)
         if not deleted:
             logger.warning(
@@ -242,6 +255,9 @@ class ConversationService:
             )
             raise NotFoundError("Conversation not found")
         await maybe_commit(self._commit)
+        # WHY: Delete disk binaries only after DB commit so failed commits do not lose files.
+        if storage_keys and self._attachment_service is not None:
+            self._attachment_service.delete_storage_files(storage_keys)
         await self._invalidate_default_list(user_id)
         if self._cache is not None:
             await self._cache.delete(conv_messages_cache_key(user_id, conversation_id))

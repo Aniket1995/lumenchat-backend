@@ -184,3 +184,72 @@ class TestMockLLMProvider:
         )
         assert [c.kind for c in chunks] == ["token", "token", "token", "done"]
         assert chunks[-1].eval_tokens == 6
+
+    async def test_multimodal_vision_and_pdf_responses_are_deterministic(self) -> None:
+        """Vision ``images`` and ``[Attached PDF: ...]`` context yield deterministic replies."""
+        provider = MockLLMProvider()
+
+        vision_chunks = await _collect(
+            provider,
+            messages=[
+                LLMMessage(
+                    role="user",
+                    content="What is shown here?",
+                    images=["ZmFrZV9wbmc=", "ZmFrZV9qcGc="],
+                )
+            ],
+        )
+        vision_text = "".join(c.delta for c in vision_chunks if c.kind == "token")
+        assert "I inspected the attached image(s) (2)" in vision_text
+        assert vision_chunks[-1].kind == "done"
+
+        pdf_chunks = await _collect(
+            provider,
+            messages=[
+                LLMMessage(
+                    role="user",
+                    content=(
+                        "Summarize key figures\n\n"
+                        "[Attached PDF: q4_report.pdf (3 pages)]\n"
+                        "Revenue grew 28% year over year."
+                    ),
+                )
+            ],
+        )
+        pdf_text = "".join(c.delta for c in pdf_chunks if c.kind == "token")
+        assert "q4_report.pdf" in pdf_text
+        assert "Revenue grew 28%" in pdf_text
+
+        combined_chunks = await _collect(
+            provider,
+            messages=[
+                LLMMessage(
+                    role="user",
+                    content=(
+                        "Compare both\n\n"
+                        "[Attached PDF: spec.pdf (1 pages)]\nArchitecture overview"
+                    ),
+                    images=["aW1n"],
+                )
+            ],
+        )
+        combined_text = "".join(c.delta for c in combined_chunks if c.kind == "token")
+        assert "I inspected the attached image(s) (1)" in combined_text
+        assert "spec.pdf" in combined_text
+
+        # Existing tool triggers still fire cleanly even when attachments are present.
+        chart_chunks = await _collect(
+            provider,
+            messages=[
+                LLMMessage(
+                    role="user",
+                    content="Render a chart from this image",
+                    images=["aW1n"],
+                )
+            ],
+            tools=[{"type": "function", "function": {"name": "render_chart"}}],
+        )
+        assert any(
+            c.kind == "tool_call" and c.tool_call is not None and c.tool_call.name == "render_chart"
+            for c in chart_chunks
+        )

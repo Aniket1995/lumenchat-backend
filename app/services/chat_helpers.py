@@ -8,9 +8,11 @@ computation, and response finalization.
 from __future__ import annotations
 
 import uuid
-from collections.abc import Sequence
+from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 from typing import Any, Literal
+
+from sqlalchemy import inspect as sa_inspect
 
 from app.core.exceptions import LLMProviderError
 from app.llm.base import LLMMessage
@@ -19,12 +21,16 @@ from app.llm.tool_parser import (
     extract_fenced_charts,
     sanitize_markdown_images,
 )
+from app.models.attachment import Attachment
 from app.models.message import Message
 from app.schemas.rich_block import ChartBlock, ChoicesBlock, RichBlock
 from app.schemas.sse import SSETokenUsage
 
 DEFAULT_CONVERSATION_TITLE = "New Chat"
 MAX_AUTO_TITLE_LENGTH = 60
+DEFAULT_MAX_PDF_CONTEXT_CHARS = 12000
+DEFAULT_MAX_VISION_TURNS = 2
+ATTACHMENT_FALLBACK_PROMPT = "Analyze the attached file(s)."
 
 
 @dataclass(slots=True)
@@ -42,6 +48,7 @@ class PreparedChatTurn:
     user_prompt: str
     cache_status: Literal["hit", "miss"] = "miss"
     persisted_assistant_message: Message | None = None
+    stale_storage_keys: list[str] = field(default_factory=list)
 
 
 @dataclass(slots=True)
@@ -70,22 +77,53 @@ class FinalizedAssistantPayload:
     rich_blocks_json: list[dict[str, Any]] | None
 
 
+def safe_message_attachments(msg: Message) -> list[Attachment]:
+    """Return loaded ``Message.attachments`` without triggering async lazy loads.
+
+    WHY: Async SQLAlchemy raises ``MissingGreenlet`` when accessing an unloaded
+    relationship attribute outside a greenlet context; returning ``[]`` when
+    unloaded keeps unit/non-eager callers safe.
+    """
+    if hasattr(msg, "_sa_instance_state"):
+        state = sa_inspect(msg)
+        if "attachments" in state.unloaded:
+            return []
+    return list(getattr(msg, "attachments", []) or [])
+
+
+def _truncate_title(text: str, max_length: int) -> str:
+    """Truncate ``text`` cleanly to ``max_length`` characters with ``...``."""
+    if len(text) <= max_length:
+        return text
+    return f"{text[: max_length - 3].rstrip()}..."
+
+
 def derive_conversation_title(
     prompt: str,
     *,
+    attachments: Sequence[Attachment] | None = None,
     max_length: int = MAX_AUTO_TITLE_LENGTH,
 ) -> str:
     """Deterministically derive a concise conversation title in 0ms.
 
     Collapses internal whitespace runs and truncates with ``...`` when the
-    collapsed prompt exceeds ``max_length`` characters.
+    collapsed prompt exceeds ``max_length`` characters. Falls back to attached
+    filenames (e.g. ``"Image: diagram.png"`` or ``"PDF: report.pdf"``) when
+    ``prompt`` is empty.
     """
     collapsed = " ".join(prompt.split())
-    if not collapsed:
-        return DEFAULT_CONVERSATION_TITLE
-    if len(collapsed) <= max_length:
-        return collapsed
-    return f"{collapsed[: max_length - 3].rstrip()}..."
+    if collapsed:
+        return _truncate_title(collapsed, max_length)
+    if attachments:
+        first = attachments[0]
+        prefix = "Image" if first.kind == "image" else "PDF"
+        raw_title = (
+            f"{prefix}: {first.filename}"
+            if len(attachments) == 1
+            else f"{prefix}: {first.filename} (+{len(attachments) - 1})"
+        )
+        return _truncate_title(raw_title, max_length)
+    return DEFAULT_CONVERSATION_TITLE
 
 
 def resolve_effective_model(
@@ -107,19 +145,99 @@ def resolve_effective_model(
     return app_default_model
 
 
+def _allocate_pdf_sections(
+    visible_messages: Sequence[Message],
+    *,
+    max_pdf_context_chars: int,
+) -> dict[int, list[str]]:
+    """Format PDF attachment blocks newest-first within ``max_pdf_context_chars``."""
+    remaining_chars = max(0, max_pdf_context_chars)
+    sections_by_index: dict[int, list[str]] = {}
+    # WHY: Allocating the character budget from newest turn to oldest ensures the
+    # active PDF receives full context while preventing older PDFs from overflowing num_ctx.
+    for idx in range(len(visible_messages) - 1, -1, -1):
+        msg = visible_messages[idx]
+        if msg.role != "user":
+            continue
+        pdfs = [att for att in safe_message_attachments(msg) if att.kind == "pdf"]
+        if not pdfs:
+            continue
+        sections: list[str] = []
+        for att in pdfs:
+            pages = f"{att.page_count} pages" if att.page_count is not None else "unknown pages"
+            header = f"[Attached PDF: {att.filename} ({pages})]"
+            raw_text = (att.extracted_text or "").strip()
+            if not raw_text:
+                body = "(scanned PDF with no selectable text)"
+            elif remaining_chars <= 0:
+                body = "(omitted: PDF context budget reached)"
+            elif len(raw_text) > remaining_chars:
+                suffix = "\n...[truncated]"
+                if remaining_chars > len(suffix):
+                    body = f"{raw_text[: remaining_chars - len(suffix)]}{suffix}"
+                else:
+                    body = raw_text[:remaining_chars]
+                remaining_chars = 0
+            else:
+                body = raw_text
+                remaining_chars -= len(raw_text)
+            sections.append(f"{header}\n{body}")
+        sections_by_index[idx] = sections
+    return sections_by_index
+
+
 def build_llm_history(
     visible_messages: Sequence[Message],
     *,
     system_prompt: str | None = None,
+    encode_image: Callable[[Attachment], str] | None = None,
+    max_pdf_context_chars: int = DEFAULT_MAX_PDF_CONTEXT_CHARS,
+    max_vision_turns: int = DEFAULT_MAX_VISION_TURNS,
 ) -> list[LLMMessage]:
-    """Convert persisted visible messages and optional system prompt to ``LLMMessage``s."""
+    """Convert visible messages, system prompt, and attachments into ``LLMMessage``s."""
     history: list[LLMMessage] = []
     if system_prompt and system_prompt.strip():
         history.append(LLMMessage(role="system", content=system_prompt.strip()))
 
-    for msg in visible_messages:
-        if msg.role in ("user", "assistant"):
-            history.append(LLMMessage(role=msg.role, content=msg.content))
+    image_turn_indices = [
+        idx
+        for idx, msg in enumerate(visible_messages)
+        if msg.role == "user"
+        and any(att.kind == "image" for att in safe_message_attachments(msg))
+    ]
+    # WHY: Limiting base64 image payloads to the latest N vision turns preserves
+    # 6 GB VRAM headroom on gemma4:e2b across long multimodal conversations.
+    vision_indices = (
+        set(image_turn_indices[-max_vision_turns:])
+        if encode_image is not None and max_vision_turns > 0
+        else set()
+    )
+    pdf_sections_by_index = _allocate_pdf_sections(
+        visible_messages,
+        max_pdf_context_chars=max_pdf_context_chars,
+    )
+
+    for idx, msg in enumerate(visible_messages):
+        if msg.role == "assistant":
+            history.append(LLMMessage(role="assistant", content=msg.content))
+            continue
+        if msg.role != "user":
+            continue
+
+        attachments = safe_message_attachments(msg)
+        content = msg.content.strip()
+        if not content and attachments:
+            content = ATTACHMENT_FALLBACK_PROMPT
+        pdf_sections = pdf_sections_by_index.get(idx)
+        if pdf_sections:
+            content = f"{content}\n\n" + "\n\n".join(pdf_sections)
+
+        images: list[str] | None = None
+        if idx in vision_indices and encode_image is not None:
+            encoded = [encode_image(att) for att in attachments if att.kind == "image"]
+            images = encoded or None
+
+        history.append(LLMMessage(role="user", content=content, images=images))
     return history
 
 

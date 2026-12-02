@@ -25,6 +25,7 @@ from sqlalchemy.orm import Mapped, mapped_column, relationship
 from app.db.base import Base, UUIDPrimaryKeyMixin
 
 if TYPE_CHECKING:
+    from app.models.attachment import Attachment
     from app.models.conversation import Conversation
 
 
@@ -81,9 +82,30 @@ class Message(UUIDPrimaryKeyMixin, Base):
             name="feedback_valid",
         ),
         Index("ix_messages_conversation_sequence", "conversation_id", "sequence"),
+        # WHY: Visible history, LLM context slicing, and exports always filter to
+        # user/assistant rows; a partial index excludes tool/system rows cleanly.
+        Index(
+            "ix_messages_conv_visible_seq",
+            "conversation_id",
+            "sequence",
+            postgresql_where=text("role IN ('user', 'assistant')"),
+            sqlite_where=text("role IN ('user', 'assistant')"),
+        ),
+        # WHY: Optimizes Regenerate's preceding user-message probe
+        # (conversation_id, role='user', sequence < X ORDER BY sequence DESC LIMIT 1).
+        Index("ix_messages_conv_role_seq", "conversation_id", "role", "sequence"),
     )
 
     conversation: Mapped[Conversation] = relationship(
         "Conversation",
         back_populates="messages",
+    )
+    # WHY: passive_deletes=True delegates child cleanup to PostgreSQL ON DELETE
+    # CASCADE and avoids async lazy-load attempts during message deletion.
+    attachments: Mapped[list[Attachment]] = relationship(
+        "Attachment",
+        back_populates="message",
+        cascade="all, delete-orphan",
+        passive_deletes=True,
+        order_by="Attachment.created_at.asc()",
     )

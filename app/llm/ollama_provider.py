@@ -157,6 +157,8 @@ class OllamaProvider(BaseLLMProvider):
             "role": message.role,
             "content": message.content,
         }
+        if message.images:
+            payload["images"] = list(message.images)
         if message.tool_calls:
             payload["tool_calls"] = [
                 {

@@ -66,6 +66,15 @@ class Settings(BaseSettings):
     RATE_LIMIT_CHAT_REQUESTS: int = 30
     RATE_LIMIT_CHAT_WINDOW_SECONDS: int = 60
 
+    # Attachments & Multimodal Vision
+    ATTACHMENT_STORAGE_DIR: str = "./uploads"
+    MAX_ATTACHMENT_BYTES: int = 10 * 1024 * 1024
+    MAX_ATTACHMENTS_PER_MESSAGE: int = 4
+    MAX_PDF_STORED_CHARS: int = 40000
+    MAX_PDF_CONTEXT_CHARS: int = 12000
+    IMAGE_VISION_MAX_EDGE_PX: int = 1024
+    MAX_VISION_HISTORY_TURNS: int = 2
+
     @field_validator("APP_ENV", mode="before")
     @classmethod
     def _normalize_app_env(cls, value: Any) -> str:

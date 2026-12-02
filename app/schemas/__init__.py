@@ -1,5 +1,10 @@
 """Pydantic v2 request and response schema definitions."""
 
+from app.schemas.attachment import (
+    AttachmentKind,
+    AttachmentOut,
+    AttachmentTextOut,
+)
 from app.schemas.auth import (
     AuthTokenResponse,
     LoginRequest,
@@ -52,6 +57,9 @@ from app.schemas.sse import (
 )
 
 __all__ = [
+    "AttachmentKind",
+    "AttachmentOut",
+    "AttachmentTextOut",
     "AuthTokenResponse",
     "ChartBlock",
     "ChartPayload",

@@ -20,6 +20,9 @@ coverage.xml
 # Logs
 *.log
 
+# Uploaded attachment storage
+uploads/
+
 # Local agent context & task worklogs (tracked separately in private context repo)
 PLANNING.md
 TASK.md

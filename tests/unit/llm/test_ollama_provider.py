@@ -201,6 +201,37 @@ class TestOllamaProviderStreaming:
         assert captured_payload["messages"][1]["tool_call_id"] == "call_1"
         assert collected[-1].kind == "done"
 
+    async def test_serialize_message_includes_images_only_when_non_empty(self) -> None:
+        """Multimodal user ``images`` serialize to Ollama ``/api/chat`` wire format."""
+        captured_payload: dict[str, Any] = {}
+
+        def _handler(request: httpx.Request) -> httpx.Response:
+            nonlocal captured_payload
+            captured_payload = json.loads(request.content.decode("utf-8"))
+            line = json.dumps({"model": "gemma4:e2b", "done": True}).encode("utf-8") + b"\n"
+            return httpx.Response(200, stream=_FakeAsyncByteStream([line]))
+
+        client = _make_mock_client(_handler)
+        provider = OllamaProvider(client=client, settings=Settings(APP_ENV="test"))
+        async with client:
+            async for _ in provider.stream_chat(
+                messages=[
+                    LLMMessage(role="user", content="Plain text", images=None),
+                    LLMMessage(role="user", content="Empty images", images=[]),
+                    LLMMessage(
+                        role="user",
+                        content="Describe image",
+                        images=["YmFzZTY0aW1hZ2U="],
+                    ),
+                ],
+                model="gemma4:e2b",
+            ):
+                pass
+
+        assert "images" not in captured_payload["messages"][0]
+        assert "images" not in captured_payload["messages"][1]
+        assert captured_payload["messages"][2]["images"] == ["YmFzZTY0aW1hZ2U="]
+
     async def test_sliding_window_preserves_leading_system_prompt(self) -> None:
         """Truncates history to ``MAX_HISTORY_MESSAGES`` while keeping leading system prompt."""
         captured_messages: list[dict[str, Any]] = []

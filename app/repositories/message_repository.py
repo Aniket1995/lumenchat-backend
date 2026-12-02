@@ -7,6 +7,7 @@ from typing import Any
 
 from sqlalchemy import delete, func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.models.conversation import Conversation
 from app.models.message import Message
@@ -50,7 +51,7 @@ class MessageRepository:
         count_stmt = count_stmt.where(*conditions)
         total = int(await self._session.scalar(count_stmt) or 0)
 
-        stmt = select(Message)
+        stmt = select(Message).options(selectinload(Message.attachments))
         if user_id is not None:
             stmt = stmt.join(Conversation, Message.conversation_id == Conversation.id)
         stmt = (
@@ -79,7 +80,7 @@ class MessageRepository:
             Message.conversation_id == conversation_id,
             Message.role.in_(VISIBLE_ROLES),
         ]
-        stmt = select(Message)
+        stmt = select(Message).options(selectinload(Message.attachments))
         if user_id is not None:
             stmt = stmt.join(Conversation, Message.conversation_id == Conversation.id)
             conditions.append(Conversation.user_id == user_id)
@@ -88,6 +89,7 @@ class MessageRepository:
             stmt.where(*conditions)
             .order_by(Message.sequence.desc())
             .limit(effective_limit)
+            .execution_options(populate_existing=True)
         )
         items = list((await self._session.scalars(stmt)).all())
         items.reverse()
@@ -154,12 +156,14 @@ class MessageRepository:
             Message.id == message_id,
             Message.conversation_id == conversation_id,
         ]
-        stmt = select(Message)
+        stmt = select(Message).options(selectinload(Message.attachments))
         if user_id is not None:
             stmt = stmt.join(Conversation, Message.conversation_id == Conversation.id)
             conditions.append(Conversation.user_id == user_id)
 
-        return await self._session.scalar(stmt.where(*conditions))
+        return await self._session.scalar(
+            stmt.where(*conditions).execution_options(populate_existing=True)
+        )
 
     async def truncate_from_sequence(
         self,
@@ -206,12 +210,17 @@ class MessageRepository:
             Message.role == "user",
             Message.sequence < before_sequence,
         ]
-        stmt = select(Message)
+        stmt = select(Message).options(selectinload(Message.attachments))
         if user_id is not None:
             stmt = stmt.join(Conversation, Message.conversation_id == Conversation.id)
             conditions.append(Conversation.user_id == user_id)
 
-        stmt = stmt.where(*conditions).order_by(Message.sequence.desc()).limit(1)
+        stmt = (
+            stmt.where(*conditions)
+            .order_by(Message.sequence.desc())
+            .limit(1)
+            .execution_options(populate_existing=True)
+        )
         return await self._session.scalar(stmt)
 
     async def update_feedback(

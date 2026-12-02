@@ -454,3 +454,61 @@ class TestToolsAndRegistry:
         assert isinstance(bad_schema.result["details"], list)
         # Ensure details are 100% JSON-serializable for SSE tool_result emission.
         json.dumps(bad_schema.result)
+
+    def test_execute_tool_normalizes_nested_and_drifted_render_chart_args(self) -> None:
+        """``render_chart`` repairs nested per-row series payloads and scalar row drift."""
+        nested_gemma4_args = {
+            "chart_type": "bar",
+            "title": "Architectural Trade-Offs",
+            "x_key": "Metric",
+            "data": [
+                {
+                    "x_key": "Development Speed",
+                    "series": [
+                        {"key": "Modular Monolith", "label": "Fast"},
+                        {"key": "Event-Driven Microservices", "label": "Slow"},
+                    ],
+                    "data": [10, 3],
+                },
+                {
+                    "x_key": "Scalability Potential",
+                    "series": [
+                        {"key": "Modular Monolith", "label": "Moderate"},
+                        {"key": "Event-Driven Microservices", "label": "High"},
+                    ],
+                    "data": [5, 9],
+                },
+            ],
+        }
+        nested_res = execute_tool("render_chart", nested_gemma4_args)
+        assert nested_res.success is True
+        assert isinstance(nested_res.rich_block, ChartBlock)
+        assert [s.key for s in nested_res.rich_block.payload.series] == [
+            "Modular Monolith",
+            "Event-Driven Microservices",
+        ]
+        assert nested_res.rich_block.payload.data == [
+            {
+                "Metric": "Development Speed",
+                "Modular Monolith": 10,
+                "Event-Driven Microservices": 3,
+            },
+            {
+                "Metric": "Scalability Potential",
+                "Modular Monolith": 5,
+                "Event-Driven Microservices": 9,
+            },
+        ]
+
+        scalar_drifted = {
+            "chart_type": "bar",
+            "title": "Latency Drift",
+            "x_key": "Cache",
+            "series": [{"key": "ms", "label": "Latency (ms)"}],
+            "data": [{"x_key": "Redis", "data": "15"}],
+        }
+        scalar_res = execute_tool("render_chart", scalar_drifted)
+        assert scalar_res.success is True
+        assert isinstance(scalar_res.rich_block, ChartBlock)
+        assert scalar_res.rich_block.payload.data[0]["Cache"] == "Redis"
+        assert scalar_res.rich_block.payload.data[0]["ms"] == 15

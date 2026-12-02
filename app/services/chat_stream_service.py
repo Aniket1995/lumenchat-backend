@@ -35,18 +35,24 @@ from app.schemas.message import (
 )
 from app.schemas.settings import SettingsOut
 from app.schemas.sse import SSETokenUsage, format_sse_event
+from app.services.attachment_service import AttachmentService
 from app.services.chat_helpers import (
-    DEFAULT_CONVERSATION_TITLE,
     FinalizedAssistantPayload,
     PreparedChatTurn,
     TurnAccumulator,
-    build_llm_history,
     compute_token_usage,
-    derive_conversation_title,
     finalize_assistant_output,
-    resolve_effective_model,
 )
-from app.services.chat_turn_runner import DisconnectCheck, generate_turn_events
+from app.services.chat_turn_runner import (
+    DisconnectCheck,
+    PersistCallback,
+    generate_turn_events,
+)
+from app.services.chat_turn_setup import (
+    assemble_prepared_turn,
+    persist_send_user_turn,
+    truncate_branch_with_attachments,
+)
 from app.services.settings_service import SettingsService
 from app.services.transaction import CommitCallback, maybe_commit
 
@@ -66,6 +72,7 @@ class ChatStreamService:
         app_settings: Settings,
         commit: CommitCallback | None = None,
         cache_service: CacheService | None = None,
+        attachment_service: AttachmentService | None = None,
     ) -> None:
         """Bind repositories, LLM provider, runtime config, and optional hooks."""
         self._conversation_repo = conversation_repo
@@ -75,6 +82,7 @@ class ChatStreamService:
         self._app_settings = app_settings
         self._commit = commit
         self._cache = cache_service
+        self._attachment_service = attachment_service
 
     async def _invalidate_conversation_caches(
         self,
@@ -119,40 +127,24 @@ class ChatStreamService:
         user_message: Message,
         request_model: str | None,
         commit_setup: bool,
+        stale_storage_keys: list[str] | None = None,
     ) -> PreparedChatTurn:
-        """Assemble bounded LLM history, resolve model precedence, and commit setup."""
-        history = await self._message_repo.list_recent_visible_messages(
-            conversation.id,
+        """Delegate bounded multimodal LLM history assembly and setup commit."""
+        return await assemble_prepared_turn(
+            message_repo=self._message_repo,
+            attachment_service=self._attachment_service,
+            app_settings=self._app_settings,
+            commit=self._commit,
+            invalidate_caches=self._invalidate_conversation_caches,
             user_id=user_id,
-            limit=max(1, self._app_settings.MAX_HISTORY_MESSAGES),
-        )
-        llm_messages = build_llm_history(
-            history,
-            system_prompt=user_settings.system_prompt,
-        )
-        effective_model = resolve_effective_model(
-            request_model=request_model,
-            conversation_model=conversation.model,
-            settings_default_model=user_settings.default_model,
-            app_default_model=self._app_settings.OLLAMA_DEFAULT_MODEL,
-        )
-        if commit_setup:
-            # WHY: Commit user message, truncation, and auto-title before opening
-            # an SSE response so an immediate client disconnect never drops them.
-            await maybe_commit(self._commit)
-        await self._invalidate_conversation_caches(user_id, conversation.id)
-
-        return PreparedChatTurn(
-            conversation_id=conversation.id,
+            conversation=conversation,
             conversation_title=conversation_title,
-            user_message=user_message,
-            assistant_message_id=uuid.uuid4(),
-            model=effective_model,
-            temperature=user_settings.temperature,
-            enable_thinking=user_settings.enable_thinking,
-            llm_messages=llm_messages,
-            user_prompt=user_message.content,
+            user_settings=user_settings,
             cache_status=cache_status,
+            user_message=user_message,
+            request_model=request_model,
+            commit_setup=commit_setup,
+            stale_storage_keys=stale_storage_keys or (),
         )
 
     async def prepare_send_turn(
@@ -168,56 +160,21 @@ class ChatStreamService:
         Raises
         ------
         NotFoundError
-            If the conversation or ``edit_message_id`` is missing or foreign.
+            If the conversation, ``edit_message_id``, or any attachment is missing/foreign.
         ValidationError
-            If ``edit_message_id`` does not reference a ``user`` message.
+            If ``edit_message_id`` is not a ``user`` message or attachments are ineligible.
         """
         conversation, user_settings, cache_status = await self._load_conversation_and_settings(
             user_id,
             conversation_id,
         )
-
-        if payload.edit_message_id is not None:
-            target = await self._message_repo.get_by_id_for_conversation(
-                conversation_id,
-                payload.edit_message_id,
-                user_id=user_id,
-            )
-            if target is None:
-                raise NotFoundError("Message not found")
-            if target.role != "user":
-                raise ValidationError("Only user messages can be edited")
-            truncated = await self._message_repo.truncate_from_sequence(
-                conversation_id,
-                target.sequence,
-                user_id=user_id,
-            )
-            logger.info(
-                "Edit-and-resend truncated suffix conv_id=%s target_msg_id=%s deleted=%s",
-                conversation_id,
-                target.id,
-                truncated,
-            )
-
-        conversation_title = conversation.title
-        if conversation.title == DEFAULT_CONVERSATION_TITLE:
-            conversation_title = derive_conversation_title(payload.content)
-            await self._conversation_repo.update_for_user(
-                conversation_id,
-                user_id,
-                {"title": conversation_title},
-            )
-            logger.info(
-                "Auto-titled conversation conv_id=%s title=%r",
-                conversation_id,
-                conversation_title,
-            )
-
-        user_message = await self._message_repo.create_message(
-            conversation_id,
-            role="user",
-            content=payload.content,
+        user_message, conversation_title, stale_keys = await persist_send_user_turn(
+            conversation_repo=self._conversation_repo,
+            message_repo=self._message_repo,
+            attachment_service=self._attachment_service,
             user_id=user_id,
+            conversation=conversation,
+            payload=payload,
         )
         return await self._build_prepared_turn(
             user_id=user_id,
@@ -228,6 +185,7 @@ class ChatStreamService:
             user_message=user_message,
             request_model=payload.model,
             commit_setup=commit_setup,
+            stale_storage_keys=stale_keys,
         )
 
     async def prepare_regenerate_turn(
@@ -271,16 +229,13 @@ class ChatStreamService:
         if preceding_user is None:
             raise ValidationError("No preceding user message found")
 
-        truncated = await self._message_repo.truncate_from_sequence(
-            conversation_id,
-            target.sequence,
+        stale_keys = await truncate_branch_with_attachments(
+            message_repo=self._message_repo,
+            attachment_service=self._attachment_service,
             user_id=user_id,
-        )
-        logger.info(
-            "Regenerate truncated suffix conv_id=%s target_msg_id=%s deleted=%s",
-            conversation_id,
-            target.id,
-            truncated,
+            conversation_id=conversation_id,
+            target=target,
+            action="Regenerate",
         )
         return await self._build_prepared_turn(
             user_id=user_id,
@@ -291,6 +246,7 @@ class ChatStreamService:
             user_message=preceding_user,
             request_model=payload.model,
             commit_setup=commit_setup,
+            stale_storage_keys=stale_keys,
         )
 
     async def _persist_assistant_message(
@@ -329,6 +285,9 @@ class ChatStreamService:
         accumulator.assistant_persisted = True
         prepared.persisted_assistant_message = message
         await maybe_commit(self._commit)
+        if prepared.stale_storage_keys and self._attachment_service is not None:
+            self._attachment_service.delete_storage_files(prepared.stale_storage_keys)
+            prepared.stale_storage_keys.clear()
         await self._invalidate_conversation_caches(user_id, prepared.conversation_id)
         logger.info(
             "Persisted assistant message conv_id=%s msg_id=%s model=%s stopped=%s "
@@ -344,14 +303,12 @@ class ChatStreamService:
         )
         return finalized, usage
 
-    async def stream_prepared_turn(
+    def _make_persist_callback(
         self,
         user_id: uuid.UUID,
         prepared: PreparedChatTurn,
-        *,
-        is_disconnected: DisconnectCheck | None = None,
-    ) -> AsyncIterator[str]:
-        """Yield formatted ``event: ...\\ndata: ...\\n\\n`` SSE frames for a prepared turn."""
+    ) -> PersistCallback:
+        """Build the assistant persistence callback shared by sync and SSE turn loops."""
         async def _persist(
             acc: TurnAccumulator,
             stopped: bool,
@@ -365,11 +322,21 @@ class ChatStreamService:
                 started_at,
             )
 
+        return _persist
+
+    async def stream_prepared_turn(
+        self,
+        user_id: uuid.UUID,
+        prepared: PreparedChatTurn,
+        *,
+        is_disconnected: DisconnectCheck | None = None,
+    ) -> AsyncIterator[str]:
+        """Yield formatted ``event: ...\\ndata: ...\\n\\n`` SSE frames for a prepared turn."""
         async for event_name, payload in generate_turn_events(
             prepared=prepared,
             llm_provider=self._llm_provider,
             app_settings=self._app_settings,
-            persist_assistant=_persist,
+            persist_assistant=self._make_persist_callback(user_id, prepared),
             is_disconnected=is_disconnected,
             raise_on_llm_error=False,
         ):
@@ -427,24 +394,11 @@ class ChatStreamService:
         prepared: PreparedChatTurn,
     ) -> ChatTurnResponse:
         """Drain the shared turn generator synchronously and return ``ChatTurnResponse``."""
-        async def _persist(
-            acc: TurnAccumulator,
-            stopped: bool,
-            started_at: float,
-        ) -> tuple[FinalizedAssistantPayload, SSETokenUsage]:
-            return await self._persist_assistant_message(
-                user_id,
-                prepared,
-                acc,
-                stopped,
-                started_at,
-            )
-
         async for _event in generate_turn_events(
             prepared=prepared,
             llm_provider=self._llm_provider,
             app_settings=self._app_settings,
-            persist_assistant=_persist,
+            persist_assistant=self._make_persist_callback(user_id, prepared),
             is_disconnected=None,
             raise_on_llm_error=True,
         ):

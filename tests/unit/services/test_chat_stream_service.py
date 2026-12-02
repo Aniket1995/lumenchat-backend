@@ -12,6 +12,7 @@ from unittest.mock import AsyncMock
 
 from app.core.config import Settings
 from app.llm.base import BaseLLMProvider, LLMChunk, LLMMessage, LLMModelInfo, LLMToolCall
+from app.models.attachment import Attachment
 from app.models.conversation import Conversation
 from app.models.message import Message
 from app.models.user import UserSettings
@@ -488,3 +489,182 @@ class TestChatStreamService:
         assert regen_ev[0][0] == "meta" and regen_ev[0][1]["model"] == "mock-fast"
         assert regen_ev[-1][0] == "done"
         assert stored[-1].content == "Regenerated stream"
+
+    async def test_multimodal_attachments_auto_title_edit_and_sync_cleanup(self) -> None:
+        """Attachment-only send auto-titles, passes vision/PDFs, and cleans stale files."""
+        user_id = uuid.uuid4()
+        conv = _make_conversation(user_id, title="New Chat")
+        settings = _make_user_settings(user_id)
+        c, m, s, cm, stored = _make_service_mocks(
+            user_id=user_id, conversation=conv, user_settings=settings
+        )
+
+        img_att = Attachment(
+            id=uuid.uuid4(),
+            user_id=user_id,
+            kind="image",
+            filename="diagram.png",
+            mime_type="image/png",
+            size_bytes=512,
+            storage_key=f"{user_id}/diagram.png",
+            created_at=datetime.now(UTC),
+        )
+        pdf_att = Attachment(
+            id=uuid.uuid4(),
+            user_id=user_id,
+            kind="pdf",
+            filename="notes.pdf",
+            mime_type="application/pdf",
+            size_bytes=1024,
+            storage_key=f"{user_id}/notes.pdf",
+            page_count=2,
+            extracted_text="Important architecture notes.",
+            created_at=datetime.now(UTC),
+        )
+        att_map = {img_att.id: img_att, pdf_att.id: pdf_att}
+
+        att_service = AsyncMock()
+        att_service.validate_and_prepare_for_send = AsyncMock(
+            side_effect=lambda uid, ids, **kwargs: [att_map[i] for i in ids]
+        )
+
+        async def _link(
+            uid: uuid.UUID,
+            cid: uuid.UUID,
+            mid: uuid.UUID,
+            ids: list[uuid.UUID],
+        ) -> None:
+            del uid, cid
+            target_msg = next(msg for msg in stored if msg.id == mid)
+            target_msg.attachments = [att_map[i] for i in ids]
+
+        att_service.link_to_message = AsyncMock(side_effect=_link)
+        att_service.prepare_for_truncation = AsyncMock(return_value=[f"{user_id}/stale.pdf"])
+        att_service.encode_image_for_vision = lambda att: f"b64:{att.filename}"
+        deleted_keys: list[str] = []
+        att_service.delete_storage_files = deleted_keys.extend
+
+        provider = _ScriptedProvider(
+            [
+                [LLMChunk(kind="token", delta="Analyzed image and PDF."), LLMChunk(kind="done")],
+                [LLMChunk(kind="token", delta="Edited reply."), LLMChunk(kind="done")],
+            ]
+        )
+        service = ChatStreamService(
+            conversation_repo=c,
+            message_repo=m,
+            settings_repo=s,
+            llm_provider=provider,
+            app_settings=_make_settings(),
+            commit=cm,
+            attachment_service=att_service,
+        )
+
+        # Attachment-only SSE turn derives title and passes images + PDF text to LLM.
+        ev = _parse_sse_frames(
+            [
+                f
+                async for f in service.send_message_stream(
+                    user_id,
+                    conv.id,
+                    SendMessageRequest(content="", attachment_ids=[img_att.id, pdf_att.id]),
+                )
+            ]
+        )
+        assert ev[0][1]["conversation_title"] == "Image: diagram.png (+1)"
+        llm_user_msg = provider.calls[0]["messages"][0]
+        assert llm_user_msg.images == ["b64:diagram.png"]
+        assert "[Attached PDF: notes.pdf (2 pages)]" in llm_user_msg.content
+        assert "Important architecture notes." in llm_user_msg.content
+
+        # Sync edit-and-resend retaining img_att cleans stale_keys only after commit.
+        first_user_msg_id = stored[0].id
+        sync_res = await service.send_message(
+            user_id,
+            conv.id,
+            SendMessageRequest(
+                content="Focus on the diagram",
+                edit_message_id=first_user_msg_id,
+                attachment_ids=[img_att.id],
+            ),
+        )
+        assert sync_res.assistant_message.content == "Edited reply."
+        assert len(sync_res.user_message.attachments) == 1
+        assert sync_res.user_message.attachments[0].filename == "diagram.png"
+        assert deleted_keys == [f"{user_id}/stale.pdf"]
+
+    async def test_ollama_missing_chart_triggers_single_tool_recovery_pass(self) -> None:
+        """Recover missing ``render_chart`` call when Ollama promises a chart."""
+        user_id = uuid.uuid4()
+        conv = _make_conversation(user_id, title="New Chat", model="gemma4:e2b")
+        settings = _make_user_settings(user_id, enable_thinking=True)
+        conv_repo, msg_repo, settings_repo, commit_mock, stored = _make_service_mocks(
+            user_id=user_id, conversation=conv, user_settings=settings
+        )
+
+        class _OllamaStubProvider(_ScriptedProvider):
+            @property
+            def provider_name(self) -> Literal["ollama", "mock"]:
+                return "ollama"
+
+        provider = _OllamaStubProvider(
+            [
+                [
+                    LLMChunk(
+                        kind="token",
+                        delta="Here is a chart summarizing the core trade-offs:\n\n",
+                    ),
+                    LLMChunk(kind="done", prompt_tokens=40, eval_tokens=15),
+                ],
+                [
+                    LLMChunk(
+                        kind="tool_call",
+                        tool_call=LLMToolCall(
+                            id="call_recover",
+                            name="render_chart",
+                            arguments={
+                                "chart_type": "bar",
+                                "title": "Monolith vs Microservices",
+                                "x_key": "Metric",
+                                "data": [
+                                    {
+                                        "x_key": "Speed",
+                                        "series": [
+                                            {"key": "Monolith", "label": "Monolith"},
+                                            {"key": "Microservices", "label": "Microservices"},
+                                        ],
+                                        "data": [9, 4],
+                                    }
+                                ],
+                            },
+                        ),
+                    ),
+                    LLMChunk(kind="done", prompt_tokens=60, eval_tokens=20),
+                ],
+            ]
+        )
+        service = ChatStreamService(
+            conversation_repo=conv_repo,
+            message_repo=msg_repo,
+            settings_repo=settings_repo,
+            llm_provider=provider,
+            app_settings=_make_settings(),
+            commit=commit_mock,
+        )
+
+        events = _parse_sse_frames(
+            [
+                f
+                async for f in service.send_message_stream(
+                    user_id,
+                    conv.id,
+                    SendMessageRequest(
+                        content="Compare monolith vs microservices and explain by using charts"
+                    ),
+                )
+            ]
+        )
+        event_names = [name for name, _ in events]
+        assert "rich_block" in event_names
+        assert [b["type"] for b in (stored[-1].rich_blocks or [])] == ["chart", "choices"]
+        assert len(provider.calls) == 2

@@ -12,6 +12,7 @@ from pydantic import ValidationError
 
 from app.core.config import Settings
 from app.core.exceptions import NotFoundError
+from app.models.attachment import Attachment
 from app.models.conversation import Conversation
 from app.models.message import Message
 from app.models.user import UserSettings
@@ -259,6 +260,32 @@ class TestConversationService:
         with pytest.raises(NotFoundError):
             await service.delete_conversation(user_id, conv_id)
 
+    async def test_delete_conversation_cleans_up_attachment_files_after_commit(self) -> None:
+        """``delete_conversation`` deletes stored attachment binaries after DB commit."""
+        user_id = uuid.uuid4()
+        conv_id = uuid.uuid4()
+        conv_repo = AsyncMock()
+        conv_repo.delete_for_user.return_value = True
+        settings_repo = AsyncMock()
+        attachment_repo = AsyncMock()
+        attachment_repo.list_storage_keys_for_conversation.return_value = [
+            f"{user_id}/a.png",
+            f"{user_id}/b.pdf",
+        ]
+        deleted: list[str] = []
+        attachment_service = AsyncMock()
+        attachment_service.delete_storage_files = deleted.extend
+
+        service = ConversationService(
+            conv_repo,
+            settings_repo,
+            _make_app_settings(),
+            attachment_repo=attachment_repo,
+            attachment_service=attachment_service,
+        )
+        await service.delete_conversation(user_id, conv_id)
+        assert deleted == [f"{user_id}/a.png", f"{user_id}/b.pdf"]
+
 
 class TestExportService:
     """Unit tests for ``ExportService`` Markdown and JSON transcript formatting."""
@@ -424,3 +451,57 @@ class TestExportService:
         assert parsed["messages"][0]["role"] == "user"
         assert parsed["messages"][0]["content"] == "Hello JSON"
         assert parsed["messages"][0]["token_usage"] == {"prompt_tokens": 10}
+        assert parsed["messages"][0]["attachments"] == []
+
+    async def test_export_markdown_and_json_include_message_attachments(self) -> None:
+        """Exports render attachment metadata in both Markdown and JSON formats."""
+        user_id = uuid.uuid4()
+        conv = _make_conversation(user_id, title="Multimodal Export")
+        img_att = Attachment(
+            id=uuid.uuid4(),
+            user_id=user_id,
+            conversation_id=conv.id,
+            kind="image",
+            filename="arch.png",
+            mime_type="image/png",
+            size_bytes=2048,
+            storage_key=f"{user_id}/arch.png",
+            width=800,
+            height=600,
+            created_at=datetime(2026, 12, 1, 10, 0, 0, tzinfo=UTC),
+        )
+        pdf_att = Attachment(
+            id=uuid.uuid4(),
+            user_id=user_id,
+            conversation_id=conv.id,
+            kind="pdf",
+            filename="spec.pdf",
+            mime_type="application/pdf",
+            size_bytes=4096,
+            storage_key=f"{user_id}/spec.pdf",
+            page_count=5,
+            extracted_text="Section 1",
+            created_at=datetime(2026, 12, 1, 10, 0, 1, tzinfo=UTC),
+        )
+        msg = _make_message(conv.id, sequence=1, role="user", content="See attached files.")
+        msg.attachments = [img_att, pdf_att]
+
+        conv_repo = AsyncMock()
+        conv_repo.get_by_id_for_user.return_value = conv
+        conv_repo.list_ordered_messages_for_export.return_value = [msg]
+        service = ExportService(conv_repo)
+
+        md_export = await service.export_conversation(user_id, conv.id, "md")
+        assert "**Attachments:**" in md_export.content
+        assert "`arch.png` (image, 2048 bytes, 800x600)" in md_export.content
+        assert "`spec.pdf` (pdf, 4096 bytes, 5 pages)" in md_export.content
+
+        json_export = await service.export_conversation(user_id, conv.id, "json")
+        parsed = json.loads(json_export.content)
+        atts = parsed["messages"][0]["attachments"]
+        assert len(atts) == 2
+        assert atts[0]["filename"] == "arch.png"
+        assert atts[0]["kind"] == "image"
+        assert atts[1]["filename"] == "spec.pdf"
+        assert atts[1]["page_count"] == 5
+        assert atts[1]["extracted_char_count"] == len("Section 1")

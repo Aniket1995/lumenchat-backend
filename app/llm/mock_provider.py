@@ -9,6 +9,7 @@ from __future__ import annotations
 
 import asyncio
 import json
+import re
 from collections.abc import AsyncIterator, Sequence
 from typing import Any, Literal
 
@@ -75,12 +76,70 @@ def _extract_tool_names(tools: Sequence[dict[str, Any]] | None) -> set[str]:
     return names
 
 
+_PDF_CONTEXT_RE = re.compile(
+    r"\[Attached PDF:\s*([^\n\]]+?)(?:\s*\([^)]*\))?\](?:\n(.*?))?(?=\n\n\[Attached PDF:|\Z)",
+    re.DOTALL,
+)
+
+
 def _last_user_prompt(messages: Sequence[LLMMessage]) -> str:
     """Return the most recent ``role == 'user'`` message content, or empty string."""
     for message in reversed(messages):
         if message.role == "user":
             return message.content
     return messages[-1].content if messages else ""
+
+
+def _count_user_images(messages: Sequence[LLMMessage]) -> int:
+    """Count attached vision images on the latest user turn (or recent user turns)."""
+    user_messages = [m for m in messages if m.role == "user"]
+    if user_messages and user_messages[-1].images:
+        return len(user_messages[-1].images)
+    return sum(len(m.images) for m in user_messages if m.images)
+
+
+def _extract_pdf_contexts(messages: Sequence[LLMMessage]) -> list[tuple[str, str]]:
+    """Extract ``(filename, excerpt)`` pairs from ``[Attached PDF: ...]`` blocks."""
+    results: list[tuple[str, str]] = []
+    seen_names: set[str] = set()
+    for message in messages:
+        if message.role != "user" or "[Attached PDF:" not in message.content:
+            continue
+        for match in _PDF_CONTEXT_RE.finditer(message.content):
+            filename = match.group(1).strip()
+            raw_excerpt = (match.group(2) or "").strip()
+            collapsed_excerpt = " ".join(raw_excerpt.split())[:80]
+            if filename and filename not in seen_names:
+                seen_names.add(filename)
+                results.append((filename, collapsed_excerpt))
+    return results
+
+
+def _build_multimodal_response(
+    *,
+    image_count: int,
+    pdf_contexts: list[tuple[str, str]],
+    prompt_text: str,
+) -> list[str]:
+    """Build deterministic token chunks referencing attached images and/or PDFs."""
+    # Strip embedded [Attached PDF: ...] block so snippet reflects the user's question.
+    clean_prompt = prompt_text.split("[Attached PDF:", 1)[0].strip()
+    snippet = clean_prompt[:40] or "your attached file(s)"
+    parts: list[str] = []
+    if image_count > 0:
+        parts.append(
+            f"I inspected the attached image(s) ({image_count}) "
+            f"for your request: {snippet}."
+        )
+    if pdf_contexts:
+        pdf_desc = "; ".join(
+            f"{name} ({excerpt})" if excerpt else name
+            for name, excerpt in pdf_contexts
+        )
+        parts.append(f"Based on the attached PDF {pdf_desc}, here is the summary for: {snippet}.")
+    combined = " ".join(parts)
+    midpoint = max(1, len(combined) // 2)
+    return [combined[:midpoint], combined[midpoint:]]
 
 
 class MockLLMProvider(BaseLLMProvider):
@@ -137,7 +196,13 @@ class MockLLMProvider(BaseLLMProvider):
         """Yield deterministic ``LLMChunk`` streams driven by prompt keywords."""
         del temperature, num_ctx  # Accepted for BaseLLMProvider interface parity.
 
-        prompt_tokens = max(1, sum(max(1, len(m.content.split())) for m in messages))
+        prompt_tokens = max(
+            1,
+            sum(
+                max(1, len(m.content.split())) + (len(m.images) * 16 if m.images else 0)
+                for m in messages
+            ),
+        )
 
         if enable_thinking:
             yield LLMChunk(kind="thinking", delta="Analyzing request context. ")
@@ -163,7 +228,9 @@ class MockLLMProvider(BaseLLMProvider):
             return
 
         prompt_text = _last_user_prompt(messages)
-        prompt_lower = prompt_text.lower()
+        # WHY: Strip injected [Attached PDF: ...] blocks before checking mock keyword
+        # triggers so words like "chart" or "diagram" inside PDF text do not hijack replies.
+        prompt_lower = prompt_text.split("[Attached PDF:", 1)[0].lower()
         tool_names = _extract_tool_names(tools)
 
         if "slow" in prompt_lower or "abort" in prompt_lower:
@@ -254,6 +321,25 @@ class MockLLMProvider(BaseLLMProvider):
                 model=model,
                 prompt_tokens=prompt_tokens,
                 eval_tokens=32,
+                finish_reason="stop",
+            )
+            return
+
+        image_count = _count_user_images(messages)
+        pdf_contexts = _extract_pdf_contexts(messages)
+        if image_count > 0 or pdf_contexts:
+            mm_chunks = _build_multimodal_response(
+                image_count=image_count,
+                pdf_contexts=pdf_contexts,
+                prompt_text=prompt_text,
+            )
+            for delta in mm_chunks:
+                yield LLMChunk(kind="token", delta=delta)
+            yield LLMChunk(
+                kind="done",
+                model=model,
+                prompt_tokens=prompt_tokens,
+                eval_tokens=16,
                 finish_reason="stop",
             )
             return

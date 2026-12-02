@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import logging
+import re
 import time
 from collections.abc import AsyncIterator, Awaitable, Callable, Sequence
 from dataclasses import dataclass, field
@@ -15,6 +16,8 @@ from pydantic import BaseModel
 from app.core.config import Settings
 from app.core.exceptions import LLMProviderError
 from app.llm.base import BaseLLMProvider, LLMMessage, LLMToolCall
+from app.llm.tool_parser import extract_fenced_charts
+from app.llm.tools.chart_tool import RENDER_CHART_TOOL_DEFINITION
 from app.llm.tools.registry import execute_tool, get_tool_definitions
 from app.schemas.rich_block import ChartBlock, ChoicesBlock, ImageBlock
 from app.schemas.sse import (
@@ -51,6 +54,99 @@ class IterationOutcome:
     tool_calls: list[LLMToolCall] = field(default_factory=list)
     text_parts: list[str] = field(default_factory=list)
     aborted: bool = False
+
+
+_CHART_INTENT_RE = re.compile(
+    r"\b(?:charts?|graphs?|plots?|histograms?|bar\s+chart|line\s+chart|pie\s+chart|area\s+chart|visuali[sz](?:e|ing|ation)s?)\b",
+    re.IGNORECASE,
+)
+_DANGLING_CHART_PROMISE_RE = re.compile(
+    r"(?:here\s+is|below\s+is|following\s+is|here's)\s+(?:a|an|the)\s+(?:summary\s+|comparative\s+|bar\s+|line\s+|pie\s+)?chart\b",
+    re.IGNORECASE,
+)
+
+
+def _should_attempt_chart_recovery(
+    *,
+    llm_provider: BaseLLMProvider,
+    prepared: PreparedChatTurn,
+    acc: TurnAccumulator,
+    aborted: bool,
+) -> bool:
+    """Return True when an Ollama turn asked/promised a chart but emitted none."""
+    if aborted or getattr(llm_provider, "provider_name", None) != "ollama":
+        return False
+    if any(isinstance(b, ChartBlock) for b in acc.rich_blocks):
+        return False
+    assistant_text = "".join(acc.content_parts).strip()
+    if not assistant_text:
+        return False
+    if extract_fenced_charts(assistant_text)[1]:
+        return False
+    return bool(
+        _CHART_INTENT_RE.search(prepared.user_prompt)
+        or _DANGLING_CHART_PROMISE_RE.search(assistant_text)
+    )
+
+
+async def _recover_missing_chart_events(
+    *,
+    llm_provider: BaseLLMProvider,
+    prepared: PreparedChatTurn,
+    llm_messages: Sequence[LLMMessage],
+    num_ctx: int,
+    acc: TurnAccumulator,
+    is_disconnected: DisconnectCheck | None,
+    set_active_stream: Callable[[AsyncIterator[Any] | None], None],
+) -> AsyncIterator[tuple[str, BaseModel]]:
+    """Run one fast think=False pass forcing structured ``render_chart`` output."""
+    assistant_text = "".join(acc.content_parts).strip()
+    # WHY: Small local models occasionally emit prose ending in "Here is a chart:"
+    # without firing `tool_calls`. A single think=False tool-focused pass yields
+    # real metrics matching the assistant's own summary in ~1s without guessing.
+    recovery_messages = [
+        *llm_messages,
+        LLMMessage(role="assistant", content=assistant_text),
+        LLMMessage(
+            role="user",
+            content=(
+                "Call the render_chart tool right now to visualize the key numeric metrics "
+                "from your summary above. Provide top-level chart_type, title, x_key, "
+                "series, and flat data rows."
+            ),
+        ),
+    ]
+    recovery_acc = TurnAccumulator(
+        first_chunk_at=acc.first_chunk_at,
+        prompt_tokens=acc.prompt_tokens,
+        eval_tokens=acc.eval_tokens,
+    )
+    recovery_outcome = IterationOutcome()
+    async for _ev in stream_llm_iteration(
+        llm_provider=llm_provider,
+        prepared=prepared,
+        llm_messages=recovery_messages,
+        tools=[RENDER_CHART_TOOL_DEFINITION],
+        num_ctx=num_ctx,
+        allow_tools=True,
+        acc=recovery_acc,
+        outcome=recovery_outcome,
+        is_disconnected=is_disconnected,
+        set_active_stream=set_active_stream,
+    ):
+        pass
+    acc.eval_tokens = recovery_acc.eval_tokens
+    chart_calls = [tc for tc in recovery_outcome.tool_calls if tc.name == "render_chart"]
+    if not chart_calls:
+        return
+    tool_msgs: list[LLMMessage] = []
+    async for event_pair in execute_iteration_tools(
+        tool_calls=chart_calls[:1],
+        acc=acc,
+        tool_messages_out=tool_msgs,
+        is_disconnected=is_disconnected,
+    ):
+        yield event_pair
 
 
 async def close_stream_quietly(stream: AsyncIterator[Any] | None) -> None:
@@ -262,6 +358,23 @@ async def generate_turn_events(
                 )
             )
             llm_messages.extend(executed_tool_messages)
+
+        if _should_attempt_chart_recovery(
+            llm_provider=llm_provider,
+            prepared=prepared,
+            acc=acc,
+            aborted=aborted,
+        ):
+            async for event_pair in _recover_missing_chart_events(
+                llm_provider=llm_provider,
+                prepared=prepared,
+                llm_messages=llm_messages,
+                num_ctx=app_settings.OLLAMA_NUM_CTX,
+                acc=acc,
+                is_disconnected=is_disconnected,
+                set_active_stream=_set_active_stream,
+            ):
+                yield event_pair
 
     except LLMProviderError as exc:
         await close_stream_quietly(active_stream)

@@ -8,6 +8,7 @@ from typing import Any
 
 from sqlalchemy import func, select, update
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import selectinload
 
 from app.models.conversation import Conversation
 from app.models.message import Message
@@ -192,6 +193,7 @@ class ConversationRepository:
         """
         stmt = (
             select(Message)
+            .options(selectinload(Message.attachments))
             .join(Conversation, Message.conversation_id == Conversation.id)
             .where(
                 Message.conversation_id == conversation_id,

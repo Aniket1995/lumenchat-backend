@@ -29,6 +29,8 @@ class LLMMessage(BaseModel):
 
     role: Literal["system", "user", "assistant", "tool"]
     content: str = ""
+    # WHY: Ollama /api/chat accepts base64-encoded images on multimodal user turns.
+    images: list[str] | None = None
     tool_calls: list[LLMToolCall] | None = None
     tool_call_id: str | None = None
     name: str | None = None

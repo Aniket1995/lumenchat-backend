@@ -244,9 +244,19 @@ class TestCoreHTTPAndMigrationsIntegration:
                 )
                 assert {
                     "ix_users_email",
+                    "ix_users_email_lower",
                     "ix_conversations_title_lower",
+                    "ix_conversations_title_trgm",
                     "ix_conversations_user_pinned_updated",
+                    "ix_conversations_user_updated",
                     "ix_messages_conversation_sequence",
+                    "ix_messages_conv_visible_seq",
+                    "ix_messages_conv_role_seq",
+                    "ix_attachments_message_created",
+                    "ix_attachments_user_created",
+                    "ix_attachments_conversation_id",
+                    "ix_attachments_conv_user_storage",
+                    "ix_attachments_user_unlinked_created",
                 }.issubset(indexes)
 
             down = _run_alembic("downgrade", "base")

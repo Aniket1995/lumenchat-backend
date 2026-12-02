@@ -10,7 +10,11 @@ from typing import Any
 
 from pydantic import BaseModel, ValidationError
 
-from app.llm.tool_parser import ToolArgumentParseError, repair_tool_arguments
+from app.llm.tool_parser import (
+    ToolArgumentParseError,
+    normalize_chart_arguments,
+    repair_tool_arguments,
+)
 from app.llm.tools.chart_tool import (
     RENDER_CHART_TOOL_DEFINITION,
     RenderChartArgs,
@@ -132,6 +136,9 @@ def execute_tool(name: str, raw_arguments: dict[str, Any] | str) -> ToolExecutio
             result={"status": "error", "error": str(exc)},
             rich_block=None,
         )
+
+    if name == "render_chart":
+        repaired_args = normalize_chart_arguments(repaired_args)
 
     try:
         validated_args = spec.args_model.model_validate(repaired_args)

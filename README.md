@@ -66,17 +66,63 @@ Browse the full visual gallery in **[docs/diagrams/README.md](./docs/diagrams/RE
 
 ---
 
+## LLM Setup (Ollama & Offline Mock Mode)
+
+LumenChat supports **local Ollama** (`LLM_PROVIDER=ollama`, default) and a **deterministic offline mock provider** (`LLM_PROVIDER=mock`) requiring no GPU or external API keys.
+
+### Using Local Ollama (`gemma4:e2b`)
+1. **Install Ollama:** Download from [ollama.com](https://ollama.com) (or on Linux: `curl -fsSL https://ollama.com/install.sh | sh`).
+2. **Pull the default model** (fits inside 6 GB VRAM with `OLLAMA_NUM_CTX=4096`, supports tool calls, thinking, and image vision):
+   ```bash
+   ollama pull gemma4:e2b
+   ```
+   *(To use another pulled Ollama model, set `OLLAMA_DEFAULT_MODEL=<model-tag>` or select it in the UI Settings dialog—all installed models from `GET /api/tags` appear automatically.)*
+3. **Expose Ollama for Docker Containers (Linux hosts):**
+   Docker containers reach the host via `host.docker.internal:11434`. On Linux, bind Ollama to `0.0.0.0:11434` instead of loopback-only `127.0.0.1`:
+   ```bash
+   # Manual foreground server
+   OLLAMA_HOST=0.0.0.0:11434 ollama serve
+   ```
+   Or if running via `systemd`:
+   ```bash
+   sudo systemctl edit ollama
+   # Add under [Service]:
+   # Environment="OLLAMA_HOST=0.0.0.0:11434"
+   sudo systemctl daemon-reload && sudo systemctl restart ollama
+   ```
+   *(If a local firewall such as `ufw` is active, ensure Docker bridge traffic can reach port `11434`, e.g., `sudo ufw allow in on docker0 to any port 11434 proto tcp`.)*
+4. **Verify Ollama is reachable from the backend:**
+   ```bash
+   curl -fsS http://localhost:8000/health/ready
+   # Expected with Ollama running: {"status":"ready","postgres":true,"redis":"ok","llm":"ok"}
+   ```
+
+### Running Without a GPU / Ollama (`LLM_PROVIDER=mock`)
+To run and test the entire UI, SSE streaming, tool calling, charts, inline SVG diagrams, and multimodal uploads with zero LLM daemon or API keys:
+```bash
+LLM_PROVIDER=mock docker compose --profile app up --build -d
+```
+
+---
+
 ## Docker Compose & Local Setup
 
 ### Option A: Full-Stack Docker Compose (Backend + Frontend + Postgres + Redis)
 Clone [lumenchat-frontend](https://github.com/Aniket1995/lumenchat-frontend) alongside `lumenchat-backend` (`../lumenchat-frontend`), then run:
 ```bash
-# Start with local Ollama (or pass LLM_PROVIDER=mock for offline mock LLM mode)
+# Start with local Ollama (ensure `ollama pull gemma4:e2b` and host Ollama running)
 docker compose --profile app up --build -d
+
+# Or start in offline mock mode (no Ollama/GPU required)
+# LLM_PROVIDER=mock docker compose --profile app up --build -d
 
 # Seed demo user & sample rich conversation (idempotent)
 docker compose exec backend python -m app.db.seed
 ```
+- **Web App (Nginx):** `http://localhost:3000`
+- **Backend OpenAPI Docs:** `http://localhost:8000/docs`
+- **Readiness Probe:** `curl -fsS http://localhost:3000/health/ready`
+
 *(If running backend + Postgres + Redis only without the frontend repo, use `docker compose --profile backend up --build -d`.)*
 
 ### Option B: Local Development Mode (Standalone)

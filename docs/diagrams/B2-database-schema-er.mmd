@@ -1,0 +1,70 @@
+erDiagram
+    USERS {
+        uuid id PK "pk_users"
+        varchar_320 email UK "ix_users_email + UNIQUE lower(email)"
+        varchar_64 username
+        text hashed_password "Argon2id"
+        boolean is_active "default true"
+        timestamptz created_at
+        timestamptz updated_at
+    }
+
+    USER_SETTINGS {
+        uuid id PK "pk_user_settings"
+        uuid user_id FK "UNIQUE uq_user_settings_user_id ON DELETE CASCADE"
+        varchar_16 theme_mode "IN ('light','dark')"
+        varchar_120 default_model "default gemma4:e2b"
+        text system_prompt "nullable"
+        float temperature "0.0 .. 2.0"
+        boolean stream_responses "default true"
+        boolean enable_thinking "default false"
+        timestamptz updated_at
+    }
+
+    CONVERSATIONS {
+        uuid id PK "pk_conversations"
+        uuid user_id FK "ON DELETE CASCADE"
+        varchar_255 title "B-tree lower(title) + pg_trgm GIN"
+        varchar_120 model "default gemma4:e2b"
+        boolean is_pinned "ix_conversations_user_pinned_updated"
+        timestamptz created_at
+        timestamptz updated_at "ix_conversations_user_updated"
+    }
+
+    MESSAGES {
+        uuid id PK "pk_messages"
+        uuid conversation_id FK "ON DELETE CASCADE"
+        bigint sequence "IDENTITY monotonic order"
+        varchar_16 role "IN ('system','user','assistant','tool')"
+        text content
+        text thinking "nullable"
+        jsonb rich_blocks "chart/image/choices nullable"
+        varchar_8 feedback "NULL or IN ('up','down')"
+        boolean is_stopped "default false"
+        jsonb token_usage "ttft_ms, tok/s, cache nullable"
+        timestamptz created_at "clock_timestamp()"
+    }
+
+    ATTACHMENTS {
+        uuid id PK "pk_attachments"
+        uuid user_id FK "ON DELETE CASCADE"
+        uuid conversation_id FK "nullable ON DELETE CASCADE"
+        uuid message_id FK "nullable staged->bound ON DELETE CASCADE"
+        varchar_16 kind "IN ('image','pdf')"
+        varchar_255 filename
+        varchar_120 mime_type
+        integer size_bytes
+        varchar_512 storage_key UK "uq_attachments_storage_key"
+        integer width "nullable"
+        integer height "nullable"
+        integer page_count "nullable"
+        text extracted_text "bounded pypdf text nullable"
+        timestamptz created_at "clock_timestamp() + partial unlinked idx"
+    }
+
+    USERS ||--o| USER_SETTINGS : "1:1 owns (CASCADE)"
+    USERS ||--o{ CONVERSATIONS : "1:N owns (CASCADE)"
+    USERS ||--o{ ATTACHMENTS : "1:N uploads (CASCADE)"
+    CONVERSATIONS ||--o{ MESSAGES : "1:N ordered by sequence (CASCADE)"
+    CONVERSATIONS |o--o{ ATTACHMENTS : "0..1:N scopes (CASCADE)"
+    MESSAGES |o--o{ ATTACHMENTS : "0..1:N links via message_id (CASCADE)"

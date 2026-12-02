@@ -19,6 +19,40 @@ Built with strict 4-layer separation (`app/api/` -> `app/services/` -> `app/repo
 
 ---
 
+## Architecture Diagrams
+
+Browse the full visual gallery in **[docs/diagrams/README.md](./docs/diagrams/README.md)**:
+
+| ID | Diagram | Rendered SVG | Mermaid |
+| :--- | :--- | :--- | :--- |
+| **B1** | Topology, Containers & 4-Layer FastAPI Separation | [B1 SVG](./docs/diagrams/B1-backend-topology.mmd.drawio.svg) | [`.mmd`](./docs/diagrams/B1-backend-topology.mmd) |
+| **B2** | PostgreSQL 16 Database Schema & Alembic Indexes | [B2 SVG](./docs/diagrams/B2-database-schema-er.mmd.drawio.svg) | [`.mmd`](./docs/diagrams/B2-database-schema-er.mmd) |
+| **B3** | Auth, Rate Limiting & Fail-Open Cache Sequence | [B3 SVG](./docs/diagrams/B3-auth-and-cache-sequence.drawio.svg) | [`.mmd`](./docs/diagrams/B3-auth-and-cache-sequence.mmd) |
+| **B4** | Multimodal Attachments, Bounded Tool Loop & SSE Streaming | [B4 SVG](./docs/diagrams/B4-multimodal-streaming-sequence.mmd.drawio.svg) | [`.mmd`](./docs/diagrams/B4-multimodal-streaming-sequence.mmd) |
+| **B5** | Edit & Resend, Regenerate, Delete Cleanup & Export | [B5 SVG](./docs/diagrams/B5-edit-regenerate-cleanup-activity.drawio.svg) | [`.mmd`](./docs/diagrams/B5-edit-regenerate-cleanup-activity.mmd) |
+
+### System Topology (`B1`)
+![Backend Topology](./docs/diagrams/B1-backend-topology.mmd.drawio.svg)
+
+<details>
+<summary>Expand Database Schema (B2), Auth/Cache (B3), Streaming (B4) & Lifecycle (B5) Diagrams</summary>
+
+#### B2 — Database Schema (ER)
+![B2 Database Schema](./docs/diagrams/B2-database-schema-er.mmd.drawio.svg)
+
+#### B3 — Auth, Rate Limiting & Cache Sequence
+![B3 Auth and Cache Sequence](./docs/diagrams/B3-auth-and-cache-sequence.drawio.svg)
+
+#### B4 — Multimodal Attachments & SSE Streaming Sequence
+![B4 Multimodal Streaming Sequence](./docs/diagrams/B4-multimodal-streaming-sequence.mmd.drawio.svg)
+
+#### B5 — Edit, Regenerate, Delete Cleanup & Export
+![B5 Edit Regenerate Cleanup Activity](./docs/diagrams/B5-edit-regenerate-cleanup-activity.drawio.svg)
+
+</details>
+
+---
+
 ## Tech Stack
 
 - **Runtime:** Python 3.12, FastAPI, Uvicorn, `uv`

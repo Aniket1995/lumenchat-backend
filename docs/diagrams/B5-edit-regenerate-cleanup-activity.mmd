@@ -1,0 +1,29 @@
+flowchart TD
+    Start(["Conversation Mutation / Lifecycle Request"]) --> Op{"Operation Type"}
+
+    Op -- "Edit & Resend (edit_message_id)" --> E1["validate_send_attachments()\n(user-owned & unlinked OR same edit_message_id)"]
+    E1 --> E2["Verify target message exists & role == user"]
+    E2 --> E3["list_storage_keys_for_conversation_from_sequence()\n(excluding retained attachment_ids)"]
+    E3 --> E4["unlink_from_message() for retained attachment_ids\n(SET message_id = NULL)"]
+    E4 --> E5["TRUNCATE messages WHERE sequence >= target.sequence\n(ON DELETE CASCADE drops replaced attachments)"]
+    E5 --> E6["Insert replacement user Message (new IDENTITY sequence)\n& re-link retained/new attachment_ids"]
+    E6 --> E7{"SSE or Sync?"}
+    E7 -- "SSE (commit_setup=True)" --> E8["Commit DB -> delete_storage_files(stale_keys)\n-> invalidate caches -> stream reply"]
+    E7 -- "Sync (commit_setup=False)" --> E9["Invalidate caches -> run LLM -> persist assistant\n-> Commit DB -> delete_storage_files(stale_keys) -> invalidate caches"]
+
+    Op -- "Regenerate Assistant Message" --> R1["Verify target message exists & role == assistant"]
+    R1 --> R2["Lookup closest preceding user Message\n(ix_messages_conv_role_seq)"]
+    R2 --> R3["Collect attachment storage_keys\nfor sequence >= assistant.sequence"]
+    R3 --> R4["TRUNCATE messages WHERE sequence >= assistant.sequence\n(ON DELETE CASCADE)"]
+    R4 --> R5{"SSE or Sync?"}
+    R5 -- "SSE (commit_setup=True)" --> R6["Commit DB -> delete_storage_files(stale_keys)\n-> invalidate caches -> stream reply"]
+    R5 -- "Sync (commit_setup=False)" --> R7["Invalidate caches -> run LLM -> persist assistant\n-> Commit DB -> delete_storage_files(stale_keys) -> invalidate caches"]
+
+    Op -- "Delete Conversation" --> D1["Collect all conversation storage_keys\n(ix_attachments_conv_user_storage Index-Only Scan)"]
+    D1 --> D2["DELETE conversation row\n(ON DELETE CASCADE removes messages & attachments)"]
+    D2 --> D3["Commit DB -> delete_storage_files(storage_keys)\nfrom ATTACHMENT_STORAGE_DIR (after commit)"]
+    D3 --> D4["Invalidate v1:convs & v1:conv:*:msgs caches"]
+
+    Op -- "Export (?format=md | json)" --> X1["Verify conversation ownership"]
+    X1 --> X2["SELECT user/assistant messages\n+ selectinload(Message.attachments) ORDER BY sequence"]
+    X2 --> X3["Format Markdown or JSON with rich_blocks & attachments\n+ _build_safe_filename Content-Disposition"]

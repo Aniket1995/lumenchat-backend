@@ -12,5 +12,6 @@ tests/
 *.log
 uploads/
 .git/
+docs/
 PLANNING.md
 TASK.md

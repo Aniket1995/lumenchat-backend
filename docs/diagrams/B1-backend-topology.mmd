@@ -1,0 +1,80 @@
+flowchart LR
+    Client["Browser / REST Client"]
+
+    subgraph FE_Container["Docker: chatgpt_clone_frontend (:3000 -> :80)"]
+        Nginx["Nginx 1.27 Reverse Proxy\n(HTTP :80, client_max_body_size 15m,\nproxy_buffering off)"]
+    end
+
+    subgraph BE_Container["Docker: chatgpt_clone_backend (:8000)"]
+        MW["ASGI Middleware\nCORSMiddleware\nRequestIDMiddleware (Pure ASGI)"]
+        RL["Route Dependencies\nSlidingWindowRateLimiter\n(rate_limit_auth, rate_limit_chat;\nRedis ZSET + in-memory deque fallback)"]
+        CacheSvc["CacheService\n(Redis 7 primary +\nin-memory TTLCache fallback)"]
+
+        subgraph L1["1. Endpoints Layer (/api/v1 & /health)"]
+            E_Health["health (/live, /ready)"]
+            E_Auth["auth (/register, /login, /logout, /me)"]
+            E_Conv["conversations & messages"]
+            E_Attach["attachments (POST, /content, /text, DELETE)"]
+            E_Settings["settings & models"]
+        end
+
+        subgraph L2["2. Services & LLM Layer"]
+            S_Auth["AuthService & SettingsService"]
+            S_Conv["ConversationService, MessageService, ExportService"]
+            S_Chat["ChatStreamService, chat_turn_setup, chat_turn_runner"]
+            S_Attach["AttachmentService (Pillow, pypdf)"]
+            S_LLM["OllamaProvider / MockLLMProvider\nLocal Tools: render_chart, render_diagram, present_choices"]
+        end
+
+        subgraph L3["3. Repositories Layer"]
+            R_All["UserRepository, SettingsRepository,\nConversationRepository, MessageRepository,\nAttachmentRepository"]
+        end
+
+        subgraph L4["4. Models Layer (SQLAlchemy 2.0 Async)"]
+            M_All["User, UserSettings, Conversation,\nMessage, Attachment"]
+        end
+    end
+
+    subgraph Data_Stores["Stateful Services & Storage Volumes"]
+        PG["Docker: chatgpt_clone_postgres (:5433 -> :5432)\nPostgreSQL 16 + pgdata volume"]
+        Redis["Docker: chatgpt_clone_redis (:6379)\nRedis 7 + redisdata volume"]
+        Uploads["Volume: uploads_data\n(/app/uploads)"]
+        Ollama["Host GPU / Ollama (:11434)\ngemma4:e2b (Vision + Tools + Thinking)"]
+    end
+
+    Client -- "HTTP :3000 (/api/*, /health/*)" --> Nginx
+    Nginx -- "proxy_pass http://backend:8000" --> MW
+    Client -- "Direct dev :8000" --> MW
+    MW --> E_Health
+    MW --> RL
+    MW --> E_Settings
+    MW --> E_Conv
+    MW --> E_Attach
+    RL -- "rate_limit_auth" --> E_Auth
+    RL -- "rate_limit_chat (POST)" --> E_Conv
+    RL -- "rate_limit_chat (POST)" --> E_Attach
+    E_Health -- "ping_database" --> PG
+    E_Health -- "is_redis_healthy" --> CacheSvc
+    E_Health -- "health_check" --> S_LLM
+    E_Auth --> S_Auth
+    E_Settings --> S_Auth
+    E_Settings --> S_LLM
+    E_Conv --> S_Conv
+    E_Conv --> S_Chat
+    E_Attach --> S_Attach
+    S_Chat --> S_LLM
+    S_Chat --> S_Attach
+    S_Conv -- "delete_storage_files" --> S_Attach
+    S_Auth --> R_All
+    S_Conv --> R_All
+    S_Chat --> R_All
+    S_Attach --> R_All
+    R_All --> M_All
+    M_All -- "asyncpg (PostgreSQL 16)" --> PG
+    RL -- "ZSET (v1:ratelimit:*)" --> Redis
+    S_Auth -- "jti blocklist & settings cache" --> CacheSvc
+    S_Conv -- "cache-aside & invalidation" --> CacheSvc
+    S_Chat -- "settings cache & invalidation" --> CacheSvc
+    CacheSvc -- "Primary Redis client" --> Redis
+    S_Attach -- "Original PNG/JPEG/WEBP/PDF" --> Uploads
+    S_LLM -- "POST /api/chat (NDJSON), GET /api/tags" --> Ollama

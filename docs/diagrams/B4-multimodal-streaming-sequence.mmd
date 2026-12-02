@@ -1,0 +1,64 @@
+sequenceDiagram
+    autonumber
+    participant Client
+    participant AttachAPI as Attachments Endpoint & Service
+    participant MsgAPI as Messages Endpoint & ChatStreamService
+    participant Setup as chat_turn_setup & Repositories
+    participant Runner as chat_turn_runner
+    participant Ollama as OllamaProvider (gemma4:e2b)
+    participant Disk as /app/uploads + PostgreSQL + CacheService
+
+    rect rgb(245, 240, 255)
+        Note over Client,Disk: 1. Pre-Upload Image or PDF Attachment
+        Client->>AttachAPI: POST /api/v1/attachments (multipart file)
+        AttachAPI->>AttachAPI: Validate magic bytes (PNG/JPEG/WEBP/PDF) & <=10MB
+        AttachAPI->>AttachAPI: Pillow verify + EXIF dimensions OR pypdf extract text
+        AttachAPI->>Disk: Write original bytes to storage_key + INSERT attachments (message_id=NULL)
+        AttachAPI-->>Client: 201 AttachmentOut (width/height/page_count/is_scanned)
+    end
+
+    rect rgb(235, 248, 255)
+        Note over Client,Disk: 2. Prepare Turn, Bind Attachments & Assemble Multimodal Context
+        Client->>MsgAPI: POST /api/v1/conversations/{id}/messages/stream
+        MsgAPI->>Setup: prepare_send_turn(user_id, conv_id, payload, commit_setup=True)
+        Setup->>Disk: Optional edit truncation + auto-title + INSERT user Message + link attachments
+        Setup->>Setup: build_llm_history() (PDF budget <=12000 chars + resize last 2 vision turns <=1024px base64)
+        Setup->>Disk: Commit setup, delete stale truncated files & invalidate CacheService
+    end
+
+    rect rgb(240, 252, 244)
+        Note over Client,Disk: 3. Bounded Tool-Calling & SSE Token Loop
+        MsgAPI->>Runner: StreamingResponse -> generate_turn_events()
+        Runner-->>Client: event: meta
+        loop Up to MAX_TOOL_ITERATIONS (3) + final text pass
+            Runner->>Ollama: POST /api/chat (stream NDJSON, windowed messages + images + tools)
+            loop Stream chunks
+                alt Client disconnected (is_disconnected)
+                    Runner->>Ollama: close_stream_quietly()
+                else Thinking / Token / ToolCall chunk
+                    Ollama-->>Runner: chunk (thinking / token / tool_call)
+                    Runner-->>Client: event: thinking / event: token
+                end
+            end
+            opt Tool calls returned (and allow_tools)
+                Runner-->>Client: event: tool_call
+                Runner->>Runner: execute_tool() locally (render_chart | render_diagram | present_choices)
+                Runner-->>Client: event: tool_result (+ event: rich_block for chart/image)
+                Note over Runner,Ollama: Append assistant tool_calls + role="tool" summary for next pass
+            end
+        end
+        opt Ollama promised chart without tool/fenced block
+            Runner->>Ollama: _recover_missing_chart_events() (forced render_chart pass)
+            Runner->>Runner: execute_tool(render_chart) -> event: tool_call / tool_result / rich_block
+        end
+    end
+
+    alt Task Cancelled (BaseException)
+        Runner->>Disk: CancelScope(shield=True) close_stream_quietly() + persist_assistant(is_stopped=true)
+    else LLMProviderError
+        Runner->>Disk: persist_assistant(is_stopped=true)
+        Runner-->>Client: event: error
+    else Completed or Loop-Detected Disconnect (aborted=true/false)
+        Runner->>Disk: persist_assistant(aborted) + token_usage
+        Runner-->>Client: event: rich_block (fenced) / event: choices (if not aborted) / event: done
+    end

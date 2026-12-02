@@ -1,0 +1,55 @@
+sequenceDiagram
+    autonumber
+    participant Client
+    participant RateLimiter as SlidingWindowRateLimiter
+    participant AuthEp as Auth / Dependencies
+    participant AuthSvc as AuthService & Security
+    participant ConvSvc as Conversation / Settings / Message Service
+    participant Cache as CacheService (Redis 7 + TTLCache)
+    participant Redis as Redis 7 (Primary Store)
+    participant PG as PostgreSQL 16
+
+    rect rgb(235, 245, 255)
+        Note over Client,PG: 1. Login & JWT Issuance
+        Client->>RateLimiter: POST /api/v1/auth/login
+        RateLimiter->>Redis: ZSET pipeline v1:ratelimit:auth:ip:{client_ip} (or deque fallback)
+        alt Limit Exceeded
+            RateLimiter-->>Client: 429 RATE_LIMIT_EXCEEDED (+ Retry-After & X-RateLimit-*)
+        else Allowed
+            RateLimiter->>AuthEp: Forward request
+            AuthEp->>AuthSvc: AuthService.login(payload)
+            AuthSvc->>PG: SELECT users WHERE lower(email) = :email
+            AuthSvc->>AuthSvc: verify_password (Argon2id) + create_access_token (HS256 + jti)
+            AuthSvc-->>Client: 200 AuthTokenResponse (access_token + UserOut)
+        end
+    end
+
+    rect rgb(240, 252, 244)
+        Note over Client,PG: 2. Protected Cache-Aside Read Path (Settings / Conversations / Messages)
+        Client->>AuthEp: GET /api/v1/conversations (Bearer JWT)
+        AuthEp->>AuthSvc: decode_access_token()
+        AuthEp->>Cache: is_revoked(jti) -> Redis GET + local TTLCache check (v1:jwt:blacklist:{jti})
+        AuthEp->>PG: Load User by sub (verify is_active)
+        AuthEp->>ConvSvc: list_conversations(user_id)
+        ConvSvc->>Cache: get_json(v1:convs:{user_id}:default)
+        Cache->>Redis: GET v1:convs:{user_id}:default (falls back to TTLCache on error)
+        alt Cache Hit (Redis or TTLCache fallback)
+            Cache-->>ConvSvc: Cached JSON payload
+            ConvSvc-->>Client: 200 Response
+        else Cache Miss (or Redis Timeout -> Fail-Open)
+            ConvSvc->>PG: SELECT conversations ORDER BY is_pinned DESC, updated_at DESC, id DESC
+            ConvSvc->>Cache: set_json(v1:convs:{user_id}:default, TTL 120s)
+            Cache->>Redis: SET ... EX 120 (or TTLCache fallback)
+            ConvSvc-->>Client: 200 Response
+        end
+    end
+
+    rect rgb(255, 244, 240)
+        Note over Client,Redis: 3. Logout & Token Revocation
+        Client->>RateLimiter: POST /api/v1/auth/logout (Bearer JWT)
+        RateLimiter->>AuthEp: rate_limit_auth + get_current_token_payload()
+        AuthEp->>AuthSvc: AuthService.logout(token_payload)
+        AuthSvc->>Cache: revoke(jti, exp) -> write to BOTH TTLCache and Redis SET EX
+        Cache->>Redis: SET v1:jwt:blacklist:{jti} "1" EX remaining_ttl
+        AuthSvc-->>Client: 200 LogoutResponse
+    end

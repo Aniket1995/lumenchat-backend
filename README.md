@@ -1,0 +1,111 @@
+# LumenChat — Backend API
+
+FastAPI + async SQLAlchemy 2.0 + PostgreSQL 16 + Redis 7 + Ollama (`gemma4:e2b`) backend powering **LumenChat**, a streaming conversational AI workspace with interactive charts, inline SVG diagrams, and follow-up choice chips.
+
+---
+
+## Architecture & Key Capabilities
+
+Built with strict 4-layer separation (`app/api/` -> `app/services/` -> `app/repositories/` -> `app/models/`, alongside `app/llm/` and `app/events/`):
+
+- **Authentication & Security:** Argon2id password hashing (`pwdlib`), HS256 Bearer JWTs, Redis-backed `jti` token revocation on logout, `is_active` enforcement, and per-user resource ownership isolation (`404 NOT_FOUND` on cross-tenant access).
+- **Real-Time SSE & Sync Chat Engine:**
+  - Typed 9-event SSE stream (`meta`, `thinking`, `tool_call`, `tool_result`, `rich_block`, `token`, `choices`, `done`, `error`) plus non-streaming sync parity.
+  - Pure-ASGI `RequestIDMiddleware` inside `CORSMiddleware` so mid-stream client TCP disconnects immediately persist partial responses with `is_stopped = true`.
+  - Bounded tool loop (`MAX_TOOL_ITERATIONS=3`) supporting `render_chart` (Recharts payload + fenced ```` ```chart ```` fallback), `render_diagram` (inline SVG), and `present_choices` (follow-up prompt chips).
+- **Conversation Lifecycle & Export:** Chronological `sequence`-ordered messages supporting Edit & Branch (`edit_message_id`), Regenerate, thumbs `up`/`down` feedback, full-text search/date-range pagination, and path-safe Markdown / JSON transcript downloads.
+- **Caching & Rate Limiting:** Read-through Redis caching (`user_settings`, conversation lists, message pages) and atomic sliding-window Lua/sorted-set rate limiters (`X-RateLimit-*`, `429 RATE_LIMIT_EXCEEDED` + `Retry-After`), with automatic fail-open in-memory fallback when Redis is unavailable.
+- **Deterministic Offline Mock Mode:** `LLM_PROVIDER=mock` (`MockLLMProvider`) enables deterministic, fast testing of text streaming, chart tools, fenced charts, inline SVG diagrams, choice chips, and slow/abort streams without a GPU or Ollama daemon.
+
+---
+
+## Tech Stack
+
+- **Runtime:** Python 3.12, FastAPI, Uvicorn, `uv`
+- **Database & Migrations:** PostgreSQL 16, SQLAlchemy 2.0 (`asyncpg`), Alembic
+- **Cache & Rate Limit:** Redis 7 (`redis.asyncio`, fail-open in-memory fallback)
+- **LLM Integration:** Local Ollama (`httpx` NDJSON `/api/chat`, `/api/tags`) + deterministic `MockLLMProvider`
+- **Testing & Quality:** `pytest`, `pytest-asyncio`, `pytest-cov`, `httpx`, `ruff`
+
+---
+
+## Local Setup (Standalone)
+
+### 1. Install Dependencies
+```bash
+uv sync --dev
+```
+
+### 2. Configure Environment
+```bash
+cp .env.example .env
+```
+Update `.env` values as needed (for local production-like runs, change `JWT_SECRET_KEY`).
+
+### 3. Run Database Migrations & Seed Demo Data
+Ensure PostgreSQL and Redis are running (matching `DATABASE_URL` and `REDIS_URL`), then run:
+```bash
+uv run alembic upgrade head
+uv run python -m app.db.seed
+```
+The idempotent seed script creates a demo account with a rich sample conversation (`Platform Architecture & Rich Content Demo`) containing interactive chart, inline SVG diagram, and choice blocks:
+- **Email:** `demo@example.com`
+- **Password:** `DemoPass123!`
+
+### 4. Start the API Server
+```bash
+uv run uvicorn app.main:app --host 0.0.0.0 --port 8000 --reload
+```
+Open interactive OpenAPI docs at `http://localhost:8000/docs`.
+
+---
+
+## Environment Variables (`.env.example`)
+
+| Variable | Default | Description |
+|---|---|---|
+| `APP_ENV`, `APP_NAME`, `LOG_LEVEL` | `development`, `"ChatGPT Clone API"`, `INFO` | Runtime metadata and structured JSON log level |
+| `POSTGRES_DB`, `POSTGRES_USER`, `POSTGRES_PASSWORD`, `POSTGRES_HOST_PORT` | `chatgpt_clone`, `postgres`, `postgres`, `5433` | PostgreSQL connection parameters |
+| `DATABASE_URL` | `postgresql+asyncpg://postgres:postgres@localhost:5433/chatgpt_clone` | Async SQLAlchemy connection string |
+| `REDIS_URL`, `REDIS_HOST_PORT` | `redis://localhost:6379/0`, `6379` | Redis URL (`CACHE_FALLBACK_*` configures in-memory fallback) |
+| `JWT_SECRET_KEY`, `JWT_ALGORITHM`, `ACCESS_TOKEN_EXPIRE_MINUTES` | `dev-only-...`, `HS256`, `60` | Bearer token signing & TTL |
+| `CORS_ORIGINS` | `["http://localhost:5173","http://localhost:3000"]` | Allowed frontend origins |
+| `LLM_PROVIDER` | `ollama` | `"ollama"` for live inference or `"mock"` for deterministic offline mode |
+| `OLLAMA_BASE_URL`, `DOCKER_OLLAMA_BASE_URL` | `http://localhost:11434`, `http://host.docker.internal:11434` | Native vs Docker host Ollama origins |
+| `OLLAMA_DEFAULT_MODEL`, `OLLAMA_NUM_CTX`, `OLLAMA_TIMEOUT_SECONDS` | `gemma4:e2b`, `4096`, `120` | Default model, context budget, and HTTP timeout |
+| `OLLAMA_ENABLE_THINKING_DEFAULT`, `MAX_HISTORY_MESSAGES`, `MAX_TOOL_ITERATIONS` | `false`, `16`, `3` | Reasoning flag, sliding history cap, and tool loop bound |
+| `RATE_LIMIT_ENABLED`, `RATE_LIMIT_AUTH_*`, `RATE_LIMIT_CHAT_*` | `true`, `20/60s`, `30/60s` | Sliding-window quotas for `/auth/*` and chat routes |
+
+---
+
+## API Endpoints Overview
+
+- **Health:** `GET /health/live`, `GET /health/ready`
+- **Auth (`/api/v1/auth`):** `POST /register`, `POST /login`, `POST /logout`, `GET /me`
+- **Models & Settings (`/api/v1`):** `GET /models`, `GET /settings`, `PATCH /settings`
+- **Conversations (`/api/v1/conversations`):** `GET ""` (`q`, `from`, `to`, `limit`, `offset`), `POST ""`, `GET /{id}`, `PATCH /{id}`, `DELETE /{id}`, `GET /{id}/export?format=md|json`
+- **Messages & Chat (`/api/v1/conversations/{id}`):** `GET /messages`, `POST /messages`, `POST /messages/stream`, `POST /messages/{msg_id}/regenerate`, `POST /messages/{msg_id}/regenerate/stream`, `PATCH /messages/{msg_id}/feedback`
+
+---
+
+## Running Tests & Quality Checks
+
+```bash
+# Static lint
+uv run ruff check app tests
+
+# Unit & integration suite (excludes live Ollama daemon specs)
+uv run pytest -m "not live_ollama" --ignore=tests/integration/test_deployed_docker_api.py --cov=app --cov-report=term-missing --cov-fail-under=85
+
+# Live Docker API integration suite (when container stack is running on :8000)
+uv run pytest tests/integration/test_deployed_docker_api.py -v
+```
+
+---
+
+## Assumptions & Design Trade-Offs
+
+- **VRAM-Constrained Context Budget:** `OLLAMA_NUM_CTX=4096` and `MAX_HISTORY_MESSAGES=16` keep `gemma4:e2b` reliable within a 6 GB GPU memory envelope while preserving leading system prompts.
+- **Explicit Service-Boundary Commits:** Write services (`AuthService`, `SettingsService`, `ConversationService`, `MessageService`, `ChatStreamService`) commit transactions via a shared `maybe_commit` hook **before** Redis cache invalidation or returning HTTP responses, avoiding FastAPI post-`yield` read-after-write races on immediate chained requests.
+- **Docker -> Host Ollama Networking on Linux:** Reaching host Ollama from the backend container via `host.docker.internal:11434` requires binding host Ollama to `OLLAMA_HOST=0.0.0.0:11434` (and allowing Docker bridge traffic on TCP `11434`).
+- **Offline Testability:** `LLM_PROVIDER=mock` allows full FE development, CI checks, and Postman/Newman verification even without local GPU resources.

@@ -1,0 +1,29 @@
+# Python & uv artifacts
+.venv/
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+
+# Environment & secrets
+.env
+.env.local
+
+# Testing, linting & coverage
+.pytest_cache/
+.ruff_cache/
+.mypy_cache/
+.coverage
+htmlcov/
+coverage.xml
+
+# Logs
+*.log
+
+# Local agent context & task worklogs (tracked separately in private context repo)
+PLANNING.md
+TASK.md
+INTEGRATION_PLANNING.md
+INTEGRATION_TASKS.md
+NEWMAN_SUIT_PLANNING.md
+NEWMAN_SUIT_TASKS.md

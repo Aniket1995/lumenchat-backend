@@ -13,5 +13,7 @@ tests/
 uploads/
 .git/
 docs/
+ARCHITECTURE.md
+docker-compose.yml
 PLANNING.md
 TASK.md

@@ -213,7 +213,7 @@ uv run pytest tests/integration/test_deployed_docker_api.py -v
 
 ## Demo Video
 
-* **Full-Stack Feature Walkthrough (Google Drive):** [Watch Demo Recording](https://drive.google.com/file/d/1WogAp7oa1xggCR3m440CNTRuqplLGWRz/view?usp=sharing) *(screen recording without audio)*
+* **Full-Stack Voiceover Demo Walkthrough (Google Drive):** [Watch Voiceover Demo](https://drive.google.com/file/d/18MX3WAXSpKY408Jq8b-GL0c1OZ6poWNH/view?usp=sharing)
 
 ---
 
